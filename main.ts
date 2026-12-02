@@ -1,4 +1,19 @@
-// Nonogram solver: exact line DP propagation + backtracking search.
+// Nonogram solver: exact line DP propagation + belief propagation
+// (BP) with decimation + backtracking search.
+//
+// v5 adds a belief-propagation phase between exact probing and the
+// backtracking search. The line automaton DP is reused in a weighted
+// forward-backward form: given per-cell prior probabilities of
+// "filled" from the perpendicular direction, it computes the exact
+// posterior marginal of every cell over all placements consistent
+// with the known cells. Rows and columns exchange marginals with
+// damping until they settle; the combined beliefs then either drive
+// decimation (fix the most biased cells, verified by exact
+// propagation, with limited backtracking) or guide the search's
+// cell branching (most biased cell first, BP-preferred value first),
+// depending on BP_MODE. Exact propagation and probing remain the
+// only authority: BP never decides a cell on its own in guide mode,
+// and decimation fixes are always re-checked by propagation.
 //
 // Deterministic by construction: no clock reads, no randomness, fixed
 // iteration order everywhere. Search is cut off only by deterministic
@@ -33,7 +48,8 @@ const DEBUG = false;
 // longer starve the puzzles after it.
 const NODE_LIMIT = 2000000;
 const WORK_LIMIT = 120000; // fallback; normally replaced dynamically
-const GLOBAL_WORK_LIMIT = 500000;
+const GLOBAL_WORK_LIMIT = Number(process.env.GLOBAL_WORK_LIMIT ?? 800000);
+const PROBE_BIG_CAP = Number(process.env.PROBE_BIG_CAP ?? 12000); // root-probing soft cap for large puzzles: BP decimation is far stronger there, so probing only gets a small slice
 
 let workUnits = 0; // line analyses performed (cumulative over the run)
 let searchNodes = 0; // search nodes entered (cumulative over the run)
@@ -43,6 +59,24 @@ let workBase = 0; // workUnits at the start of the current puzzle
 let nodeBase = 0; // searchNodes at the start of the current puzzle
 let puzzleWorkLimit = WORK_LIMIT; // this puzzle's work allowance
 let puzzlesLeft = 1; // puzzles remaining including the current one
+
+// ------------------------------------------------- belief propagation
+// Mode: 'off' | 'dec' (decimation) | 'guide' (search guidance) |
+// 'both'. The BP_* constants are the adopted configuration; the env
+// overrides exist only for local measurement and default to them.
+const BP_MODE = process.env.BP_MODE ?? 'both';
+const BP_SWEEPS = Number(process.env.BP_SWEEPS ?? 40); // max message sweeps per BP run
+const BP_DAMP = Number(process.env.BP_DAMP ?? 0.5); // damping on message updates
+const BP_TOL = 1e-4; // sweep convergence threshold (max message change)
+const BP_EPS = 0.001; // prior clamp, keeps every placement's weight > 0
+const BP_MSG_EPS = 1e-6; // message clamp: stored messages for unknown cells stay inside (0, 1), so the extrinsic division never sees 0/0
+const BP_BATCH_BIAS = Number(process.env.BP_BATCH_BIAS ?? 0.35); // batch decimation threshold on |belief - 1/2|
+const BP_BATCH_CAP = 256; // max cells fixed per decimation batch
+const BP_MIN_BIAS = Number(process.env.BP_MIN_BIAS ?? 0.03); // single-cell decimation threshold
+const BP_WORK_FRACTION = Number(process.env.BP_WORK_FRACTION ?? 0.6); // share of the puzzle allowance BP may spend
+const BP_ENDGAME_WORK = Number(process.env.BP_ENDGAME_WORK ?? 60000); // exact-search slice per decimation endgame
+let bpWorkCap = Infinity; // absolute workUnits ceiling for BP in this puzzle
+let guideBelief = null; // Float64Array of beliefs for search guidance, or null
 
 // ---------------------------------------------------------------- parsing
 
@@ -167,6 +201,86 @@ function analyzeLine(auto, known, n) {
     }
   }
   return { ok, canFill, canEmpty };
+}
+
+// Weighted forward-backward on the same automaton, for belief
+// propagation. prior[i] is the incoming probability that cell i is
+// filled (from the perpendicular direction's messages). Returns the
+// exact posterior marginal P(filled) of every cell over all
+// placements consistent with the known cells, each placement weighted
+// by the product of its cells' priors. Both passes are normalized
+// per step; the per-cell ratio filled/(filled+empty) is unaffected
+// by the independent scalings, so the marginals stay exact.
+// Scratch buffers are shared; the returned marg array is BP_MARG and
+// must be consumed before the next call. Costs 3 work units (float
+// work in both directions plus the marginal extraction).
+const BPF = new Float64Array(71 * LINE_STRIDE);
+const BPB = new Float64Array(71 * LINE_STRIDE);
+const BP_MARG = new Float64Array(71);
+
+function analyzeLineBP(auto, known, n, prior) {
+  workUnits += 3;
+  const { S, start, accept, transE, transF } = auto;
+  const wF = new Float64Array(n);
+  const wE = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    let q = prior[i];
+    if (q < BP_EPS) q = BP_EPS;
+    else if (q > 1 - BP_EPS) q = 1 - BP_EPS;
+    wF[i] = known[i] === 2 ? 0 : q;
+    wE[i] = known[i] === 1 ? 0 : 1 - q;
+  }
+  BPF.fill(0, 0, (n + 1) * LINE_STRIDE);
+  BPF[start] = 1;
+  for (let i = 0; i < n; i++) {
+    const base = i * LINE_STRIDE;
+    const nbase = (i + 1) * LINE_STRIDE;
+    for (let s = 0; s < S; s++) {
+      const a = BPF[base + s];
+      if (a === 0) continue;
+      if (wE[i] > 0 && transE[s] >= 0) BPF[nbase + transE[s]] += a * wE[i];
+      if (wF[i] > 0 && transF[s] >= 0) BPF[nbase + transF[s]] += a * wF[i];
+    }
+    let sum = 0;
+    for (let s = 0; s < S; s++) sum += BPF[nbase + s];
+    if (sum === 0) return { ok: false, marg: BP_MARG };
+    const inv = 1 / sum;
+    for (let s = 0; s < S; s++) BPF[nbase + s] *= inv;
+  }
+  if (BPF[n * LINE_STRIDE + accept] === 0) return { ok: false, marg: BP_MARG };
+  BPB.fill(0, 0, (n + 1) * LINE_STRIDE);
+  BPB[n * LINE_STRIDE + accept] = 1;
+  for (let i = n - 1; i >= 0; i--) {
+    const base = i * LINE_STRIDE;
+    const nbase = (i + 1) * LINE_STRIDE;
+    let sum = 0;
+    for (let s = 0; s < S; s++) {
+      let v = 0;
+      if (wE[i] > 0 && transE[s] >= 0) v += wE[i] * BPB[nbase + transE[s]];
+      if (wF[i] > 0 && transF[s] >= 0) v += wF[i] * BPB[nbase + transF[s]];
+      BPB[base + s] = v;
+      sum += v;
+    }
+    if (sum > 0) {
+      const inv = 1 / sum;
+      for (let s = 0; s < S; s++) BPB[base + s] *= inv;
+    }
+  }
+  for (let i = 0; i < n; i++) {
+    const base = i * LINE_STRIDE;
+    const nbase = (i + 1) * LINE_STRIDE;
+    let f = 0;
+    let e = 0;
+    for (let s = 0; s < S; s++) {
+      const a = BPF[base + s];
+      if (a === 0) continue;
+      if (wF[i] > 0 && transF[s] >= 0) f += a * wF[i] * BPB[nbase + transF[s]];
+      if (wE[i] > 0 && transE[s] >= 0) e += a * wE[i] * BPB[nbase + transE[s]];
+    }
+    const tot = f + e;
+    BP_MARG[i] = tot > 0 ? f / tot : prior[i];
+  }
+  return { ok: true, marg: BP_MARG };
 }
 
 // Count the placements of a line consistent with its known cells,
@@ -530,10 +644,326 @@ function cellProbePass(pz) {
   return moved ? 'ok' : 'stalled';
 }
 
+// ------------------------------------------------- BP message state
+// pz.msgR / pz.msgC hold the latest marginal each row / column
+// computed for every cell; pz.belief is the combined estimate
+// (normalized product of the two directions). Messages persist
+// across BP runs within a puzzle (warm start) and are re-synced to
+// the grid at the start of every run, so the whole process stays
+// deterministic: same puzzle state, same messages, same beliefs.
+const BP_PRIOR = new Float64Array(71);
+
+function bpEnsure(pz) {
+  const total = pz.W * pz.H;
+  if (pz.msgR) return;
+  pz.msgR = new Float64Array(total).fill(0.5);
+  pz.msgC = new Float64Array(total).fill(0.5);
+  pz.belief = new Float64Array(total).fill(0.5);
+}
+
+// Extrinsic message from a line marginal m and the incoming
+// message q that was used as its prior: divide q's contribution
+// back out and renormalize. Both inputs are clamped away from 0
+// and 1 first, so the division is always finite.
+function extrinsic(m, q) {
+  const qq = q < BP_MSG_EPS ? BP_MSG_EPS : q > 1 - BP_MSG_EPS ? 1 - BP_MSG_EPS : q;
+  const mm = m < BP_MSG_EPS ? BP_MSG_EPS : m > 1 - BP_MSG_EPS ? 1 - BP_MSG_EPS : m;
+  const ef = mm / qq;
+  const ee = (1 - mm) / (1 - qq);
+  const s = ef + ee;
+  return s > 0 && Number.isFinite(s) ? ef / s : mm;
+}
+
+// Run belief propagation on the current (partially known) grid:
+// alternate row and column sweeps, each line's marginals computed
+// exactly by analyzeLineBP with the perpendicular messages as
+// priors, damped updates, until the largest message change drops
+// below BP_TOL or the sweep cap is hit. Returns 'ok', 'budget' (a
+// work cap stopped it; beliefs are still usable) or 'contradiction'
+// (cannot occur once exact propagation has run, handled anyway).
+function bpRun(pz) {
+  bpEnsure(pz);
+  const { W, H, grid } = pz;
+  const total = W * H;
+  for (let i = 0; i < total; i++) {
+    if (grid[i] === 1) { pz.msgR[i] = 1; pz.msgC[i] = 1; pz.belief[i] = 1; }
+    else if (grid[i] === 2) { pz.msgR[i] = 0; pz.msgC[i] = 0; pz.belief[i] = 0; }
+    else {
+      // A cell that was known in an earlier, since-restored branch
+      // can hold an exact 0/1 message; pull it back inside (0, 1)
+      // so it can serve as a prior and as an extrinsic divisor.
+      if (pz.msgR[i] < BP_MSG_EPS) pz.msgR[i] = BP_MSG_EPS;
+      else if (pz.msgR[i] > 1 - BP_MSG_EPS) pz.msgR[i] = 1 - BP_MSG_EPS;
+      if (pz.msgC[i] < BP_MSG_EPS) pz.msgC[i] = BP_MSG_EPS;
+      else if (pz.msgC[i] > 1 - BP_MSG_EPS) pz.msgC[i] = 1 - BP_MSG_EPS;
+    }
+  }
+  for (let sw = 0; sw < BP_SWEEPS; sw++) {
+    if (workUnits > GLOBAL_WORK_LIMIT) { globalExceeded = true; return 'budget'; }
+    if (workUnits - workBase > puzzleWorkLimit) { budgetExceeded = true; return 'budget'; }
+    if (workUnits > bpWorkCap) return 'budget';
+    let maxDelta = 0;
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        pz.rowKnown[x] = grid[y * W + x];
+        BP_PRIOR[x] = pz.msgC[y * W + x];
+      }
+      const r = analyzeLineBP(pz.rowAuto[y], pz.rowKnown, W, BP_PRIOR);
+      if (!r.ok) return 'contradiction';
+      for (let x = 0; x < W; x++) {
+        const idx = y * W + x;
+        if (grid[idx] !== 0) continue;
+        // Extrinsic message: the row's marginal at this cell already
+        // includes the column's incoming message (it was the prior),
+        // so divide that contribution back out before storing the
+        // row's own message. Without this, the two directions count
+        // each other's evidence twice and the beliefs run away to
+        // 0/1 within a few sweeps.
+        const ext = extrinsic(r.marg[x], BP_PRIOR[x]);
+        const nv = BP_DAMP * pz.msgR[idx] + (1 - BP_DAMP) * ext;
+        const d = Math.abs(nv - pz.msgR[idx]);
+        if (d > maxDelta) maxDelta = d;
+        pz.msgR[idx] = nv;
+      }
+    }
+    for (let x = 0; x < W; x++) {
+      for (let y = 0; y < H; y++) {
+        pz.colKnown[y] = grid[y * W + x];
+        BP_PRIOR[y] = pz.msgR[y * W + x];
+      }
+      const r = analyzeLineBP(pz.colAuto[x], pz.colKnown, H, BP_PRIOR);
+      if (!r.ok) return 'contradiction';
+      for (let y = 0; y < H; y++) {
+        const idx = y * W + x;
+        if (grid[idx] !== 0) continue;
+        // Extrinsic message, as in the row sweep above.
+        const ext = extrinsic(r.marg[y], BP_PRIOR[y]);
+        const nv = BP_DAMP * pz.msgC[idx] + (1 - BP_DAMP) * ext;
+        const d = Math.abs(nv - pz.msgC[idx]);
+        if (d > maxDelta) maxDelta = d;
+        pz.msgC[idx] = nv;
+      }
+    }
+    if (maxDelta < BP_TOL) break;
+  }
+  for (let i = 0; i < total; i++) {
+    if (grid[i] !== 0) continue;
+    let r = pz.msgR[i];
+    let c = pz.msgC[i];
+    if (r < 1e-6) r = 1e-6; else if (r > 1 - 1e-6) r = 1 - 1e-6;
+    if (c < 1e-6) c = 1e-6; else if (c > 1 - 1e-6) c = 1 - 1e-6;
+    const f = r * c;
+    const e = (1 - r) * (1 - c);
+    pz.belief[i] = f / (f + e);
+  }
+  return 'ok';
+}
+
+// Apply a batch of BP-confident cells at their MAP values,
+// bisecting on contradiction: a subset that propagates cleanly is
+// kept, a subset that contradicts is split, and a single cell that
+// contradicts on its own is reported as rejected — its MAP value
+// is refuted at the current state, so (whenever the current state
+// is satisfiable) the opposite value is proven. Accepted fixes
+// stay applied. Returns { rejected, solved, aborted }.
+function fixBatch(pz, cells) {
+  if (cells.length === 0) return { rejected: [], solved: false, aborted: false };
+  if (workUnits > GLOBAL_WORK_LIMIT) { globalExceeded = true; return { rejected: cells, solved: false, aborted: true }; }
+  const { W, grid } = pz;
+  const snap = snapshotState(pz);
+  for (const cell of cells) {
+    if (grid[cell] !== 0) continue; // settled by an earlier subset's propagation
+    grid[cell] = pz.belief[cell] >= 0.5 ? 1 : 2;
+    pz.unknown--;
+    pz.rowDirty[(cell / W) | 0] = 1;
+    pz.colDirty[cell % W] = 1;
+  }
+  const st = propagate(pz);
+  if (st === 'solved') return { rejected: [], solved: true, aborted: false };
+  if (st === 'ok') return { rejected: [], solved: false, aborted: false };
+  restoreState(pz, snap);
+  if (cells.length === 1) return { rejected: cells, solved: false, aborted: false };
+  const mid = cells.length >> 1;
+  const a = fixBatch(pz, cells.slice(0, mid));
+  if (a.solved || a.aborted) return a;
+  const b = fixBatch(pz, cells.slice(mid));
+  return { rejected: a.rejected.concat(b.rejected), solved: b.solved, aborted: b.aborted };
+}
+
+// BP decimation. Batch phase (iterative, monotone): ask BP for its
+// confident cells, fix them through fixBatch (wrong guesses are
+// isolated by bisection and flipped to their proven opposite), and
+// repeat at the new state. Endgame phase (recursive): when BP has
+// nothing confident left, hand a small remaining core to the exact
+// search from the current decimated state, or branch on the single
+// most biased cell with backtracking over decimation decisions.
+// Returns true when the grid is solved.
+function bpDecimate(pz, depth) {
+  if (depth > 3000) return false;
+  if (workUnits > GLOBAL_WORK_LIMIT) { globalExceeded = true; return false; }
+  if (workUnits - workBase > puzzleWorkLimit) { budgetExceeded = true; return false; }
+  const st = propagate(pz);
+  if (st === 'solved') return true;
+  if (st === 'contradiction') return false;
+  if (budgetExceeded || globalExceeded) return false;
+  const { W, H, grid } = pz;
+  const total = W * H;
+  // Failure anywhere in the heuristic phases restores this entry
+  // state (exact deductions only), so the caller's exact search
+  // never inherits a poisoned grid.
+  const entrySnap = snapshotState(pz);
+  let stale = false;
+  for (;;) {
+    if (workUnits > GLOBAL_WORK_LIMIT) { globalExceeded = true; restoreState(pz, entrySnap); return false; }
+    if (workUnits - workBase > puzzleWorkLimit) { budgetExceeded = true; restoreState(pz, entrySnap); return false; }
+    const bpBefore = workUnits;
+    const br = bpRun(pz);
+    if (br === 'contradiction') { restoreState(pz, entrySnap); return false; }
+    if (budgetExceeded || globalExceeded) { restoreState(pz, entrySnap); return false; }
+    // If BP stopped on its own sub-cap before completing even one
+    // full sweep, the beliefs were not refreshed at this state and
+    // decimating on stale beliefs just thrashes.
+    if (br === 'budget' && workUnits - bpBefore < 3 * (W + H)) { stale = true; break; }
+    const batchCells = [];
+    for (let i = 0; i < total; i++) {
+      if (grid[i] !== 0) continue;
+      if (Math.abs(pz.belief[i] - 0.5) >= BP_BATCH_BIAS) batchCells.push(i);
+    }
+    if (batchCells.length < 2) break;
+    batchCells.sort((a, b) => Math.abs(pz.belief[b] - 0.5) - Math.abs(pz.belief[a] - 0.5) || a - b);
+    const roundCells = batchCells.slice(0, BP_BATCH_CAP);
+    const roundSnap = snapshotState(pz);
+    const res = fixBatch(pz, roundCells);
+    if (res.solved) return true;
+    if (res.aborted) { restoreState(pz, entrySnap); return false; }
+    if (res.rejected.length > 0) {
+      let flipContra = false;
+      for (const cell of res.rejected) {
+        if (grid[cell] !== 0) continue;
+        grid[cell] = pz.belief[cell] >= 0.5 ? 2 : 1; // opposite of the refuted MAP value
+        pz.unknown--;
+        pz.rowDirty[(cell / W) | 0] = 1;
+        pz.colDirty[cell % W] = 1;
+      }
+      const st2 = propagate(pz);
+      if (st2 === 'solved') return true;
+      if (st2 === 'contradiction') flipContra = true;
+      if (flipContra) {
+        // A flip contradicted: some accepted fix in this round (or
+        // the flip's own premise) was wrong. Restore the round,
+        // re-apply only the accepted fixes (fixBatch is
+        // deterministic, so this reproduces them exactly), and
+        // move to the endgame with the smaller core.
+        restoreState(pz, roundSnap);
+        fixBatch(pz, roundCells);
+        if (pz.unknown === 0) return propagate(pz) === 'solved';
+        break;
+      }
+    }
+    if (pz.unknown === 0) return propagate(pz) === 'solved';
+  }
+  const cands = [];
+  if (!stale) {
+    for (let i = 0; i < total; i++) {
+      if (grid[i] !== 0) continue;
+      const bias = Math.abs(pz.belief[i] - 0.5);
+      if (bias >= BP_MIN_BIAS) cands.push([bias, i]);
+    }
+    cands.sort((a, b) => b[0] - a[0] || a[1] - b[1]);
+  }
+  // Endgame: BP has nothing confident left to fix (or its beliefs
+  // went stale) while the remaining core is small. Hand the current
+  // decimated state — not the restored entry state — to the exact
+  // search with a bounded slice of the budget. If the search proves
+  // the state dead, returning false makes decimation backtrack one
+  // decision; a solution found here is exact.
+  // Small remaining core with BP beliefs available: a dedicated
+  // depth-first search that branches on the most biased unknown
+  // cell (beliefs refreshed every few levels while BP budget
+  // remains). Far cheaper per node than re-running the whole
+  // decimation loop, so it explores much more of the core.
+  if (pz.unknown <= 400 && pz.msgR) {
+    if (coreSearch(pz, 0)) return true;
+    if (globalExceeded) { restoreState(pz, entrySnap); return false; }
+    budgetExceeded = false; // the puzzle cap inside coreSearch may have set it; the caller's search re-checks it itself
+    restoreState(pz, entrySnap);
+    return false;
+  }
+  if (stale || cands.length === 0 || (pz.unknown <= 200 && cands[0][0] < BP_BATCH_BIAS)) {
+    if (pz.unknown > 400) { restoreState(pz, entrySnap); return false; } // core too large for this handoff
+    const savedLimit = puzzleWorkLimit;
+    const used = workUnits - workBase;
+    puzzleWorkLimit = Math.min(savedLimit, used + BP_ENDGAME_WORK);
+    const okSearch = search(pz);
+    puzzleWorkLimit = savedLimit;
+    if (okSearch) return true;
+    if (globalExceeded) { restoreState(pz, entrySnap); return false; }
+    budgetExceeded = false; // the artificial endgame cap may have set it
+    restoreState(pz, entrySnap);
+    return false;
+  }
+  const cell = cands[0][1];
+  const first = pz.belief[cell] >= 0.5 ? 1 : 2;
+  for (const v of [first, 3 - first]) {
+    const snap = snapshotState(pz);
+    grid[cell] = v;
+    pz.unknown--;
+    pz.rowDirty[(cell / W) | 0] = 1;
+    pz.colDirty[cell % W] = 1;
+    if (bpDecimate(pz, depth + 1)) return true;
+    restoreState(pz, snap);
+    if (budgetExceeded || globalExceeded) return false;
+  }
+  restoreState(pz, entrySnap);
+  return false;
+}
+
+// Exact depth-first search over a small remaining core, guided by
+// the current BP beliefs: branch on the most biased unknown cell,
+// BP-preferred value first, exact propagation at every node.
+// Beliefs are refreshed every 8 levels while the BP work sub-cap
+// lasts. Deterministic (fixed scan order, index tie-breaks) and
+// bounded by the ordinary hard work caps.
+function coreSearch(pz, depth) {
+  if (depth > 4000) return false;
+  if (workUnits > GLOBAL_WORK_LIMIT) { globalExceeded = true; return false; }
+  if (workUnits - workBase > puzzleWorkLimit) { budgetExceeded = true; return false; }
+  const st = propagate(pz);
+  if (st === 'solved') return true;
+  if (st === 'contradiction') return false;
+  if (budgetExceeded || globalExceeded) return false;
+  if (depth % 8 === 0 && workUnits < bpWorkCap) {
+    if (bpRun(pz) === 'contradiction') return false;
+    if (budgetExceeded || globalExceeded) return false;
+  }
+  const { W, grid } = pz;
+  const total = W * pz.H;
+  let cell = -1;
+  let bestBias = -1;
+  for (let i = 0; i < total; i++) {
+    if (grid[i] !== 0) continue;
+    const b = Math.abs(pz.belief[i] - 0.5);
+    if (b > bestBias) { bestBias = b; cell = i; }
+  }
+  if (cell < 0) return false;
+  const first = pz.belief[cell] >= 0.5 ? 1 : 2;
+  for (const v of [first, 3 - first]) {
+    const snap = snapshotState(pz);
+    grid[cell] = v;
+    pz.unknown--;
+    pz.rowDirty[(cell / W) | 0] = 1;
+    pz.colDirty[cell % W] = 1;
+    if (coreSearch(pz, depth + 1)) return true;
+    restoreState(pz, snap);
+    if (budgetExceeded || globalExceeded) return false;
+  }
+  return false;
+}
+
 const PROBE_MAX = 12;
-// Soft work ceiling for a probing pass; when a pass hits it, the
-// fixes made so far are kept and probing stops for now (the
-// per-puzzle budget is NOT marked exceeded).
+// Soft work ceiling for one in-search probing pass; when a pass hits
+// it, the fixes made so far are kept and the search moves on to
+// branching (the per-puzzle budget is NOT marked exceeded).
 let probeSoftLimit = Infinity;
 let probeSoftHit = false;
 
@@ -594,12 +1024,30 @@ function search(pz, depth = 0) {
       return false;
     }
   }
-  // Every line has many placements: branch on the first unknown cell
-  // of the line with the fewest unknown cells.
-  const bc = branchCell(pz);
-  if (bc.cell < 0) return false; // no unknown cells but not solved: contradiction upstream
-  const cx = bc.cell % pz.W, cy = (bc.cell / pz.W) | 0;
-  for (const v of [1, 2]) {
+  // Every line has many placements: branch on one cell. With BP
+  // beliefs available, take the most biased unknown cell and try
+  // its BP-preferred value first; otherwise the first unknown cell
+  // of the line with the fewest unknown cells, filled first.
+  let cell = -1;
+  let order = null;
+  if (guideBelief) {
+    let bestBias = -1;
+    const total = pz.W * pz.H;
+    for (let i = 0; i < total; i++) {
+      if (pz.grid[i] !== 0) continue;
+      const b = Math.abs(guideBelief[i] - 0.5);
+      if (b > bestBias) { bestBias = b; cell = i; }
+    }
+    if (cell >= 0) order = guideBelief[cell] >= 0.5 ? [1, 2] : [2, 1];
+  }
+  if (cell < 0) {
+    const bc = branchCell(pz);
+    if (bc.cell < 0) return false; // no unknown cells but not solved: contradiction upstream
+    cell = bc.cell;
+    order = [1, 2];
+  }
+  const cx = cell % pz.W, cy = (cell / pz.W) | 0;
+  for (const v of order) {
     const snap = snapshotState(pz);
     pz.grid[cy * pz.W + cx] = v;
     pz.unknown--;
@@ -655,6 +1103,7 @@ function solvePuzzle(p) {
   workBase = workUnits;
   nodeBase = searchNodes;
   budgetExceeded = false;
+  guideBelief = null;
   // Fair-share cap: this puzzle may use its share of what is left of
   // the global budget (at least 60k units), so later puzzles are
   // never starved by an early hard one.
@@ -673,7 +1122,7 @@ function solvePuzzle(p) {
     const bigPuzzle = p.width * p.height > 2500;
     for (;;) {
       if (bigPuzzle) {
-        probeSoftLimit = workBase + Math.floor(puzzleWorkLimit / 2);
+        probeSoftLimit = workBase + Math.min(Math.floor(puzzleWorkLimit / 2), PROBE_BIG_CAP);
         probeSoftHit = false;
       }
       const pr = cellProbePass(pz);
@@ -689,6 +1138,25 @@ function solvePuzzle(p) {
     }
   }
   if (globalExceeded) return gridText(pz); // run budget spent: answer the propagated grid
+  // Belief-propagation phase: the exact methods stalled, so let BP
+  // estimate every unknown cell from both directions at once. BP
+  // gets at most BP_WORK_FRACTION of this puzzle's allowance, so
+  // the exact search always keeps the rest of the budget.
+  if (BP_MODE !== 'off' && !budgetExceeded) {
+    bpWorkCap = workBase + Math.floor(puzzleWorkLimit * BP_WORK_FRACTION);
+    if (BP_MODE === 'dec' || BP_MODE === 'both') {
+      if (bpDecimate(pz, 0)) {
+        if (DEBUG && !verifyGrid(p, pz)) console.error('BUG: BP decimation claimed solved but grid fails verification');
+        return gridText(pz);
+      }
+      const st2 = propagate(pz);
+      if (st2 === 'solved') return gridText(pz);
+    }
+    if ((BP_MODE === 'guide' || BP_MODE === 'both') && !globalExceeded && !budgetExceeded) {
+      bpWorkCap = workBase + Math.floor(puzzleWorkLimit * BP_WORK_FRACTION);
+      if (bpRun(pz) === 'ok') guideBelief = pz.belief;
+    }
+  }
   if (search(pz)) {
     if (DEBUG && !verifyGrid(p, pz)) console.error('BUG: search claimed solved but grid fails verification');
     return gridText(pz);
