@@ -1,6 +1,22 @@
 // Nonogram solver: exact line DP propagation + belief propagation
 // (BP) with decimation + backtracking search.
 //
+// v7 hardens the CDCL endgame after an external code review:
+// the solver's cost is charged by watched-literal scans as well
+// as conflicts (scan counts track CPU far better than conflicts
+// alone on propagation-heavy instances: ~350 scans/conflict on
+// small cores, ~1600 on the large cascade instances), the
+// endgame budget is split across the shallow attempt and the
+// cascade levels — a shallow 'unknown' (or a hard contradiction
+// found while encoding the shallow instance) now falls through
+// to the cascade with whatever budget remains, instead of ending
+// the endgame on the spot — deep cascade instances are size-
+// capped (their builds, not learnt clauses, were the real peak-
+// memory driver), and a learnt-clause database reduction (LBD /
+// activity based, with pool compaction) remains as a safety
+// valve for very long solves only: at the solve lengths these
+// budgets allow, aggressive reduction measurably hurt.
+//
 // v6 adds a CDCL SAT endgame for the residual core that BP
 // decimation leaves behind: the still-unknown cells (plus a bounded
 // set of decimation-fixed cells, reopened as selector-guarded
@@ -990,7 +1006,49 @@ const CDCL_CONFLICT_BUDGET = Number(process.env.CDCL_CONFLICT_BUDGET ?? 120000);
 const CDCL_CASCADE_BUDGET = Number(process.env.CDCL_CASCADE_BUDGET ?? 200000);
 const CDCL_MAX_VARS = 500000;
 const CDCL_MAX_CLAUSES = 1600000;
+// v7: cascade (deep) instances get much tighter caps. Relaxing
+// rounds grows the instance fast, and the deep levels past a
+// certain size have near-zero yield for a large memory cost: one
+// 92k-variable / 249k-clause build ratchets the process peak RSS
+// and is never returned by the GC. Every observed winning level
+// is far below these caps (largest: ~27k vars / ~78k clauses).
+const CDCL_DEEP_MAX_VARS = Number(process.env.CDCL_DEEP_MAX_VARS ?? 40000);
+const CDCL_DEEP_MAX_CLAUSES = Number(process.env.CDCL_DEEP_MAX_CLAUSES ?? 130000);
+// v7: the solver also counts watched-literal scans (one per clause
+// visited during propagation) and unit propagations. Measured on
+// the practice/gen cores, scans per conflict run ~350 on small
+// instances and ~1600 on the large cascade instances (most
+// assignments there come from propagation, not decisions), so a
+// pure conflict counter underprices wide instances several-fold.
+// But charging scans as the primary meter (tried at 1000/work
+// unit) starved the endgame: v6's conflict accounting had been
+// calibrated into the global budget, and the scan-honest rate
+// cut effective endgame budgets ~5x, losing gen4 i007. The
+// adopted scheme keeps v6's conflict meter and adds scans as
+// (a) a surcharge of one work unit per CDCL_SCANS_PER_WORK scans
+// on top of the conflict charge, and (b) a per-attempt cap of
+// CDCL_MAX_SCANS_PER_CONFLICT scans per conflict of budget, so a
+// pathological instance whose propagation explodes relative to
+// its conflicts is still cut off deterministically.
+const CDCL_SCANS_PER_WORK = Number(process.env.CDCL_SCANS_PER_WORK ?? 20000);
+const CDCL_CONFLICTS_PER_WORK = Number(process.env.CDCL_CONFLICTS_PER_WORK ?? 4);
+const CDCL_MAX_SCANS_PER_CONFLICT = Number(process.env.CDCL_MAX_SCANS_PER_CONFLICT ?? 2500);
+// v7: learnt-clause database reduction, kept as a safety valve
+// for very long solves only. When the learnt count passes a high
+// growing threshold, the worst quarter (by LBD, then clause
+// activity; glue clauses spared) is deleted, sparing clauses that
+// currently reason a trail assignment, and the literal pool is
+// compacted. Calibration on the gen4 cores showed aggressive
+// reduction (threshold ~2k) is a net LOSS on these structured
+// instances — conflicts +18% and peak RSS up, because the solves
+// here are budget-bounded (tens of thousands of conflicts, so
+// the learnt store stays modest) while compaction copies and
+// lost lemmas cost real work. The observed peak-RSS driver is
+// instance size, bounded separately by the deep-instance caps.
+const CDCL_REDUCE_FIRST = Number(process.env.CDCL_REDUCE_FIRST ?? 30000);
+const CDCL_REDUCE_GROWTH = Number(process.env.CDCL_REDUCE_GROWTH ?? 1.15);
 let cdclConflictsTotal = 0; // diagnostics only
+let cdclScansTotal = 0; // diagnostics only
 
 // Two instance shapes share this builder:
 //   shallow (deep = false): constants are the current grid minus
@@ -1006,6 +1064,8 @@ let cdclConflictsTotal = 0; // diagnostics only
 function buildCoreSat(pz, entryGrid, deep) {
   const { W, H, grid } = pz;
   const total = W * H;
+  const maxVars = deep ? CDCL_DEEP_MAX_VARS : CDCL_MAX_VARS;
+  const maxClauses = deep ? CDCL_DEEP_MAX_CLAUSES : CDCL_MAX_CLAUSES;
   const base = deep ? entryGrid : grid;
   const isVar = new Uint8Array(total);
   for (let i = 0; i < total; i++) if (base[i] === 0) isVar[i] = 1;
@@ -1057,7 +1117,7 @@ function buildCoreSat(pz, entryGrid, deep) {
   const clauses = [];
   const pushClause = (lits) => {
     clauses.push(lits);
-    return clauses.length <= CDCL_MAX_CLAUSES && nVars <= CDCL_MAX_VARS;
+    return clauses.length <= maxClauses && nVars <= maxVars;
   };
 
   // Encode one line. vals[k]: 0 = variable cell, 1 = filled
@@ -1099,7 +1159,7 @@ function buildCoreSat(pz, entryGrid, deep) {
       if (live[k].length < 2) continue;
       for (const s of live[k]) {
         aux[k * S + s] = alloc(false, 1);
-        if (nVars > CDCL_MAX_VARS) return false;
+        if (nVars > maxVars) return false;
       }
       if (!pushClause(live[k].map((s) => aux[k * S + s]))) return false; // at least one state
       // At most one state: pairwise for short lists, otherwise a
@@ -1115,7 +1175,7 @@ function buildCoreSat(pz, entryGrid, deep) {
         const sv = [];
         for (let j = 0; j < xs.length - 1; j++) {
           sv.push(alloc(false, 1));
-          if (nVars > CDCL_MAX_VARS) return false;
+          if (nVars > maxVars) return false;
         }
         if (!pushClause([-xs[0], sv[0]])) return false;
         for (let j = 1; j < xs.length - 1; j++) {
@@ -1168,7 +1228,7 @@ function buildCoreSat(pz, entryGrid, deep) {
     }
     if (!has) continue;
     if (!encodeLine(pz.rowAuto[y], W, vals, vids)) {
-      return clauses.length > CDCL_MAX_CLAUSES || nVars > CDCL_MAX_VARS ? null : { unsatHard: true };
+      return clauses.length > maxClauses || nVars > maxVars ? null : { unsatHard: true };
     }
   }
   for (let x = 0; x < W; x++) {
@@ -1181,7 +1241,7 @@ function buildCoreSat(pz, entryGrid, deep) {
     }
     if (!has) continue;
     if (!encodeLine(pz.colAuto[x], H, vals, vids)) {
-      return clauses.length > CDCL_MAX_CLAUSES || nVars > CDCL_MAX_VARS ? null : { unsatHard: true };
+      return clauses.length > maxClauses || nVars > maxVars ? null : { unsatHard: true };
     }
   }
   // Selector clauses for soft cells: (not sel or cell = guess).
@@ -1190,14 +1250,21 @@ function buildCoreSat(pz, entryGrid, deep) {
     const lit = grid[cell] === 1 ? cellVar[cell] : -cellVar[cell];
     if (!pushClause([-sel, lit])) return null;
   }
-  if (nVars > CDCL_MAX_VARS || clauses.length > CDCL_MAX_CLAUSES) return null;
+  if (nVars > maxVars || clauses.length > maxClauses) return null;
   return { nVars, clauses, phase, activity, cellVars, soft };
 }
 
 // A compact CDCL solver. Deterministic: fixed heap tie-breaks
-// (higher activity, then lower variable id), Luby restarts, and a
-// conflict-count budget as the only cutoff.
-function cdclSolve(nVars, clauses, phaseInit, actInit, conflictBudget) {
+// (higher activity, then lower variable id), Luby restarts, and
+// deterministic budgets as the only cutoffs: a conflict count and
+// a watched-literal scan count (v7). Learnt clauses carry an LBD
+// and an activity; at restarts the learnt database is reduced
+// (worst quarter by LBD/activity deleted, glue clauses and
+// current reasons spared) and the literal pool compacted,
+// bounding memory on long solves.
+function cdclSolve(nVars, clauses, phaseInit, actInit, budget) {
+  const conflictBudget = budget.conflicts;
+  const scanBudget = budget.scans;
   const assign = new Int8Array(nVars + 1); // 0 unassigned, 1 true, -1 false
   const lvl = new Int32Array(nVars + 1);
   const reason = new Int32Array(nVars + 1).fill(-1);
@@ -1207,26 +1274,44 @@ function cdclSolve(nVars, clauses, phaseInit, actInit, conflictBudget) {
     activity[v] = actInit[v] || 0;
     savedPhase[v] = phaseInit[v] ? 1 : -1;
   }
-  const pool = [];
-  const cOff = [];
-  const cSize = [];
-  const watch = new Map(); // literal -> array of clause ids watching it
+  let pool = [];
+  let cOff = [];
+  let cSize = [];
+  let cLearn = []; // per clause: learnt (reducible) or original
+  let cLbd = []; // per learnt clause: literal block distance
+  let cAct = []; // per clause: activity (bumped on conflict use)
+  let watch = new Map(); // literal -> array of clause ids watching it
+  let learntCount = 0;
+  let clauseInc = 1;
+  let scans = 0; // clause visits inside propagate
+  let props = 0; // unit propagations performed
   const watchPush = (lit, ci) => {
     let a = watch.get(lit);
     if (!a) { a = []; watch.set(lit, a); }
     a.push(ci);
   };
-  const addClause = (lits) => {
+  const addClause = (lits, learnt = false, lbd = 0) => {
     const ci = cOff.length;
     cOff.push(pool.length);
     cSize.push(lits.length);
+    cLearn.push(learnt);
+    cLbd.push(lbd);
+    cAct.push(0);
+    if (learnt) learntCount++;
     for (const l of lits) pool.push(l);
     watchPush(lits[0], ci);
     if (lits.length > 1) watchPush(lits[1], ci);
     return ci;
   };
+  const bumpClause = (ci) => {
+    cAct[ci] += clauseInc;
+    if (cAct[ci] > 1e100) {
+      for (let i = 0; i < cAct.length; i++) cAct[i] *= 1e-100;
+      clauseInc *= 1e-100;
+    }
+  };
   for (const c of clauses) {
-    if (c.length === 0) return { status: 'unsat', conflicts: 0 };
+    if (c.length === 0) return { status: 'unsat', conflicts: 0, scans: 0, props: 0 };
     addClause(c);
   }
   const trail = [];
@@ -1324,6 +1409,7 @@ function cdclSolve(nVars, clauses, phaseInit, actInit, conflictBudget) {
       let i = 0;
       while (i < ws.length) {
         const ci = ws[i];
+        scans++;
         const off = cOff[ci];
         const sz = cSize[ci];
         if (sz === 1) { confl = ci; qhead = trail.length; break; }
@@ -1349,6 +1435,7 @@ function cdclSolve(nVars, clauses, phaseInit, actInit, conflictBudget) {
         if (moved) continue;
         if (valueLit(other) === -1) { confl = ci; qhead = trail.length; break; }
         if (!enqueue(other, ci)) { confl = ci; qhead = trail.length; break; }
+        props++;
         i++;
       }
       if (confl >= 0) break;
@@ -1356,6 +1443,8 @@ function cdclSolve(nVars, clauses, phaseInit, actInit, conflictBudget) {
     return confl;
   };
   const seen = new Uint8Array(nVars + 1);
+  const lbdSeen = new Int32Array(nVars + 2);
+  let lbdMark = 0;
   const analyze = (conflCi) => {
     const learnt = [0];
     let pathC = 0;
@@ -1365,6 +1454,7 @@ function cdclSolve(nVars, clauses, phaseInit, actInit, conflictBudget) {
     let idx = trail.length - 1;
     let first = true;
     do {
+      if (ci >= 0) bumpClause(ci);
       const off = cOff[ci];
       const sz = cSize[ci];
       for (let k = 0; k < sz; k++) {
@@ -1390,12 +1480,76 @@ function cdclSolve(nVars, clauses, phaseInit, actInit, conflictBudget) {
     } while (pathC > 0);
     learnt[0] = -p;
     for (let k = 1; k < learnt.length; k++) seen[learnt[k] < 0 ? -learnt[k] : learnt[k]] = 0;
-    return { learnt, btlevel };
+    // LBD: distinct decision levels among the learnt literals.
+    lbdMark++;
+    let lbd = 0;
+    for (let k = 0; k < learnt.length; k++) {
+      const lv = lvl[learnt[k] < 0 ? -learnt[k] : learnt[k]];
+      if (lbdSeen[lv] !== lbdMark) { lbdSeen[lv] = lbdMark; lbd++; }
+    }
+    return { learnt, btlevel, lbd };
+  };
+  // Learnt-database reduction (v7): delete the worst quarter of
+  // the deletable learnt clauses — higher LBD first, then lower
+  // activity — sparing glue clauses (LBD <= 3) and any clause
+  // that currently reasons a trail assignment, then compact the
+  // literal pool and rebuild the watches so the freed memory is
+  // real. Called only at decision level 0 (right after a
+  // restart), where the locked set is just the level-0 reasons.
+  // Deterministic: the sort keys end with the clause id.
+  const reduceDB = () => {
+    const locked = new Set();
+    for (const l of trail) {
+      const r = reason[l < 0 ? -l : l];
+      if (r >= 0) locked.add(r);
+    }
+    const cand = [];
+    for (let ci = 0; ci < cOff.length; ci++) {
+      // Glue clauses (LBD <= 3) are never deleted: on these
+      // structured instances they carry the search, and deleting
+      // half the database per round measurably doubled conflict
+      // counts on the gen4 cores during v7 calibration.
+      if (cLearn[ci] && cLbd[ci] > 3 && !locked.has(ci)) cand.push(ci);
+    }
+    cand.sort((a, b) => cLbd[a] - cLbd[b] || cAct[b] - cAct[a] || a - b);
+    const keep = new Uint8Array(cOff.length).fill(1);
+    const nDel = cand.length >> 2; // delete only the worst quarter
+    for (let k = cand.length - nDel; k < cand.length; k++) keep[cand[k]] = 0;
+    if (nDel === 0) return;
+    const remap = new Int32Array(cOff.length).fill(-1);
+    const nPool = [];
+    const nOff = [];
+    const nSize = [];
+    const nLearn = [];
+    const nLbd = [];
+    const nAct = [];
+    for (let ci = 0; ci < cOff.length; ci++) {
+      if (!keep[ci]) continue;
+      remap[ci] = nOff.length;
+      nOff.push(nPool.length);
+      nSize.push(cSize[ci]);
+      nLearn.push(cLearn[ci]);
+      nLbd.push(cLbd[ci]);
+      nAct.push(cAct[ci]);
+      const off = cOff[ci];
+      for (let k = 0; k < cSize[ci]; k++) nPool.push(pool[off + k]);
+    }
+    pool = nPool; cOff = nOff; cSize = nSize;
+    cLearn = nLearn; cLbd = nLbd; cAct = nAct;
+    learntCount -= nDel;
+    for (let v = 1; v <= nVars; v++) {
+      if (reason[v] >= 0) reason[v] = remap[reason[v]];
+    }
+    watch = new Map();
+    for (let ci = 0; ci < cOff.length; ci++) {
+      watchPush(pool[cOff[ci]], ci);
+      if (cSize[ci] > 1) watchPush(pool[cOff[ci] + 1], ci);
+    }
   };
   // Unit clauses first (level 0).
   for (let ci = 0; ci < cOff.length; ci++) {
     if (cSize[ci] === 1 && !enqueue(pool[cOff[ci]], ci)) {
-      return { status: 'unsat', conflicts: 0 };
+      return { status: 'unsat', conflicts: 0, scans, props };
     }
   }
   const luby = (i) => {
@@ -1413,31 +1567,38 @@ function cdclSolve(nVars, clauses, phaseInit, actInit, conflictBudget) {
   let conflicts = 0;
   let restarts = 0;
   let conflictAtRestart = 0;
+  let reduceLimit = CDCL_REDUCE_FIRST;
   for (;;) {
     const confl = propagate();
     if (confl >= 0) {
       conflicts++;
-      if (decisionLevel === 0) return { status: 'unsat', conflicts };
-      if (conflicts > conflictBudget) return { status: 'unknown', conflicts };
-      const { learnt, btlevel } = analyze(confl);
+      if (decisionLevel === 0) return { status: 'unsat', conflicts, scans, props };
+      if (conflicts > conflictBudget || scans > scanBudget) return { status: 'unknown', conflicts, scans, props };
+      const { learnt, btlevel, lbd } = analyze(confl);
       cancelUntil(btlevel);
-      const ci = addClause(learnt);
+      const ci = addClause(learnt, true, lbd);
       enqueue(learnt[0], ci);
       varInc *= 1 / 0.95;
+      clauseInc *= 1 / 0.999;
     } else {
+      if (scans > scanBudget) return { status: 'unknown', conflicts, scans, props };
       if (conflicts - conflictAtRestart >= luby(restarts + 1) * 100) {
         restarts++;
         conflictAtRestart = conflicts;
         cancelUntil(0);
+        if (learntCount > reduceLimit && nVars >= 3000) {
+          reduceDB();
+          reduceLimit = Math.floor(reduceLimit * CDCL_REDUCE_GROWTH) + 1;
+        }
         continue;
       }
-      if (trail.length === nVars) return { status: 'sat', conflicts, assign };
+      if (trail.length === nVars) return { status: 'sat', conflicts, scans, props, assign };
       let v = -1;
       while (heap.length > 0) {
         const cand = heapPop();
         if (assign[cand] === 0) { v = cand; break; }
       }
-      if (v < 0) return { status: 'sat', conflicts, assign };
+      if (v < 0) return { status: 'sat', conflicts, scans, props, assign };
       trailLim.push(trail.length);
       decisionLevel++;
       enqueue(savedPhase[v] > 0 ? v : -v, -1);
@@ -1458,11 +1619,15 @@ const CDCL_DEBUG = process.env.CDCL_DEBUG === '1';
 function cdclAttempt(pz, inst, budget) {
   const res = cdclSolve(inst.nVars, inst.clauses, inst.phase, inst.activity, budget);
   cdclConflictsTotal += res.conflicts;
-  // Charge the shared work budget for the encoding and the search,
-  // so the run's total effort stays comparable to v5's accounting.
-  workUnits += Math.ceil(inst.clauses.length / 50) + Math.ceil(res.conflicts / 4);
+  cdclScansTotal += res.scans;
+  // Charge the shared work budget for the encoding and the search:
+  // v6's conflict charge plus a watched-literal scan surcharge
+  // (v7), so wide propagation-heavy instances pay closer to their
+  // real CPU while the run's total effort stays comparable to
+  // v5's accounting.
+  workUnits += Math.ceil(inst.clauses.length / 50) + Math.ceil(res.conflicts / 4) + Math.ceil(res.scans / CDCL_SCANS_PER_WORK);
   if (workUnits > GLOBAL_WORK_LIMIT) globalExceeded = true;
-  if (CDCL_DEBUG) console.error(`cdcl: ${res.status} conflicts=${res.conflicts} vars=${inst.nVars} clauses=${inst.clauses.length}`);
+  if (CDCL_DEBUG) console.error(`cdcl: ${res.status} conflicts=${res.conflicts} scans=${res.scans} props=${res.props} vars=${inst.nVars} clauses=${inst.clauses.length}`);
   if (res.status !== 'sat') return res.status;
   const snap = snapshotState(pz);
   const { W, grid } = pz;
@@ -1481,22 +1646,47 @@ function cdclAttempt(pz, inst, budget) {
   return 'unknown'; // unreachable if the encoding is right; stay safe
 }
 
-// The conflict budget an attempt may actually use: its level cap,
-// further limited to what this puzzle's fair-share work allowance
-// can pay for (at the calibrated rate of 4 conflicts per work
-// unit), so CDCL can never starve the puzzles after this one.
-function cdclAfford(cap) {
-  const left = (puzzleWorkLimit - (workUnits - workBase)) * 4;
-  return Math.max(0, Math.min(cap, left));
+// The budget an attempt may actually use, expressed in solver
+// counters. allocWork is the attempt's share of this puzzle's
+// remaining fair-share allowance in work units; the level's
+// conflict cap applies on top. The conflict budget derives from
+// the allocation at CDCL_CONFLICTS_PER_WORK per work unit, and
+// the scan budget is that conflict budget times
+// CDCL_MAX_SCANS_PER_CONFLICT, so whichever the instance burns
+// faster stops it, and CDCL can never starve the puzzles after
+// this one.
+function cdclBudget(conflictCap, allocWork) {
+  const leftWork = puzzleWorkLimit - (workUnits - workBase);
+  const work = Math.max(0, Math.min(allocWork, leftWork));
+  const conflicts = Math.min(conflictCap, Math.floor(work * CDCL_CONFLICTS_PER_WORK));
+  return {
+    conflicts,
+    scans: conflicts * CDCL_MAX_SCANS_PER_CONFLICT,
+  };
 }
 
 function cdclEndgame(pz, entrySnap, roundSnaps) {
+  // v7: the endgame's CDCL attempts share this puzzle's remaining
+  // allowance (as in v6 the endgame may use all of it), split
+  // across the levels: the shallow attempt is capped at half, and
+  // each cascade level at half of what is left (the last level
+  // may use the rest); unspent allowance flows to the next level
+  // automatically since only actual charges are tracked. A
+  // shallow 'unknown' or a hard contradiction found while
+  // encoding the shallow instance no longer ends the endgame
+  // (v6 returned at once); the cascade runs with whatever
+  // budget remains.
+  const cdclWork = Math.max(0, puzzleWorkLimit - (workUnits - workBase));
+  const endgameStart = workUnits; // CDCL spend is tracked against cdclWork from here
   const inst = buildCoreSat(pz, entrySnap.grid, false);
   if (!inst) { if (CDCL_DEBUG) console.error('cdcl: shallow instance too large'); return 'unknown'; }
-  if (inst.unsatHard) { if (CDCL_DEBUG) console.error('cdcl: hard unsat in shallow encoding'); return 'dead'; }
-  const st = cdclAttempt(pz, inst, cdclAfford(CDCL_CONFLICT_BUDGET));
-  if (st === 'sat') return 'solved';
-  if (st === 'unknown') return 'unknown';
+  if (inst.unsatHard) {
+    if (CDCL_DEBUG) console.error('cdcl: hard unsat in shallow encoding; cascading');
+  } else {
+    const st = cdclAttempt(pz, inst, cdclBudget(CDCL_CONFLICT_BUDGET, Math.floor(cdclWork / 2)));
+    if (st === 'sat') return 'solved';
+    if (CDCL_DEBUG && st === 'unknown') console.error('cdcl: shallow unknown; cascading with remaining budget');
+  }
   // The shallow instance is UNSAT: some decimation guess (or a
   // cell propagation derived from one) was wrong, and merely
   // freeing the guesses cannot repair it, because the derived
@@ -1523,16 +1713,25 @@ function cdclEndgame(pz, entrySnap, roundSnaps) {
     for (let k = 0; k < entrySnap.grid.length; k++) if (entrySnap.grid[k] === 0) u++;
     if (!seenUnk.has(u)) bases.push(entrySnap.grid);
   }
-  for (const baseGrid of bases) {
+  for (let bi = 0; bi < bases.length; bi++) {
+    const baseGrid = bases[bi];
     if (workUnits > GLOBAL_WORK_LIMIT) { globalExceeded = true; return 'unknown'; }
-    const budget = cdclAfford(CDCL_CASCADE_BUDGET);
-    if (budget < 5000) return 'unknown';
+    const leftCdcl = cdclWork - (workUnits - endgameStart);
+    if (leftCdcl < 1250) return 'unknown'; // too little left to be worth an attempt
+    const isLast = bi === bases.length - 1;
+    const alloc = isLast ? leftCdcl : Math.floor(leftCdcl / 2);
+    const budget = cdclBudget(CDCL_CASCADE_BUDGET, alloc);
     const dinst = buildCoreSat(pz, baseGrid, true);
     if (!dinst) { if (CDCL_DEBUG) console.error('cdcl: cascade instance too large'); return 'unknown'; }
     if (dinst.unsatHard) continue; // this base already contradicts a line: relax further
     const dst = cdclAttempt(pz, dinst, budget);
     if (dst === 'sat') return 'solved';
-    if (dst === 'unknown') return 'unknown';
+    if (dst === 'unknown') {
+      // v7: an exhausted level no longer ends the cascade; relax
+      // one round further with whatever budget remains.
+      if (CDCL_DEBUG) console.error('cdcl: cascade level unknown; relaxing further if budget remains');
+      continue;
+    }
     // UNSAT at this level: relax one round further.
   }
   return 'dead';
