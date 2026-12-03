@@ -1,6 +1,20 @@
 // Nonogram solver: exact line DP propagation + belief propagation
 // (BP) with decimation + backtracking search.
 //
+// v6 adds a CDCL SAT endgame for the residual core that BP
+// decimation leaves behind: the still-unknown cells (plus a bounded
+// set of decimation-fixed cells, reopened as selector-guarded
+// variables) are encoded to CNF through the same line automata and
+// solved by a small self-contained CDCL engine (watched literals,
+// 1-UIP learning, VSIDS, Luby restarts, conflict-count budgets
+// only). Cells derived by exact propagation stay hard constants;
+// only probabilistically fixed cells can be overridden by the
+// solver, which is exactly the assumption relaxation the core
+// needs. A CDCL proof of unsatisfiability means the decimated
+// state is dead and decimation backtracks, as with the old core
+// search; a budget-exhausted CDCL falls back to that search, so
+// the endgame never does worse than v5 by construction.
+//
 // v5 adds a belief-propagation phase between exact probing and the
 // backtracking search. The line automaton DP is reused in a weighted
 // forward-backward form: given per-cell prior probabilities of
@@ -355,6 +369,12 @@ function makePuzzle(p) {
   const pz = {
     W, H,
     grid: new Int8Array(W * H), // 0 unknown, 1 filled, 2 empty
+    // assump[i]: 0 when cell i was not fixed by a decimation guess,
+    // otherwise the value (1/2) a decimation step guessed for it.
+    // Exact propagation never writes here, so at any moment this
+    // marks exactly the probabilistically fixed cells on the
+    // current decimation path.
+    assump: new Int8Array(W * H),
     unknown: W * H,
     rowAuto: rows.map((c) => buildAutomaton(c)),
     colAuto: cols.map((c) => buildAutomaton(c)),
@@ -375,10 +395,11 @@ function markAllDirty(pz) {
 // and dirty flags), so a failed trial resumes exactly where it left
 // off instead of re-solving every line.
 function snapshotState(pz) {
-  return { grid: pz.grid.slice(), unknown: pz.unknown, rowDirty: pz.rowDirty.slice(), colDirty: pz.colDirty.slice() };
+  return { grid: pz.grid.slice(), assump: pz.assump.slice(), unknown: pz.unknown, rowDirty: pz.rowDirty.slice(), colDirty: pz.colDirty.slice() };
 }
 function restoreState(pz, snap) {
   pz.grid.set(snap.grid);
+  pz.assump.set(snap.assump);
   pz.unknown = snap.unknown;
   pz.rowDirty.set(snap.rowDirty);
   pz.colDirty.set(snap.colDirty);
@@ -774,6 +795,7 @@ function fixBatch(pz, cells) {
   for (const cell of cells) {
     if (grid[cell] !== 0) continue; // settled by an earlier subset's propagation
     grid[cell] = pz.belief[cell] >= 0.5 ? 1 : 2;
+    pz.assump[cell] = grid[cell]; // a decimation guess, not an exact deduction
     pz.unknown--;
     pz.rowDirty[(cell / W) | 0] = 1;
     pz.colDirty[cell % W] = 1;
@@ -812,6 +834,7 @@ function bpDecimate(pz, depth) {
   // state (exact deductions only), so the caller's exact search
   // never inherits a poisoned grid.
   const entrySnap = snapshotState(pz);
+  const roundSnaps = []; // state at the start of each decimation round, for the CDCL cascade
   let stale = false;
   for (;;) {
     if (workUnits > GLOBAL_WORK_LIMIT) { globalExceeded = true; restoreState(pz, entrySnap); return false; }
@@ -833,6 +856,7 @@ function bpDecimate(pz, depth) {
     batchCells.sort((a, b) => Math.abs(pz.belief[b] - 0.5) - Math.abs(pz.belief[a] - 0.5) || a - b);
     const roundCells = batchCells.slice(0, BP_BATCH_CAP);
     const roundSnap = snapshotState(pz);
+    roundSnaps.push(roundSnap);
     const res = fixBatch(pz, roundCells);
     if (res.solved) return true;
     if (res.aborted) { restoreState(pz, entrySnap); return false; }
@@ -841,6 +865,7 @@ function bpDecimate(pz, depth) {
       for (const cell of res.rejected) {
         if (grid[cell] !== 0) continue;
         grid[cell] = pz.belief[cell] >= 0.5 ? 2 : 1; // opposite of the refuted MAP value
+        pz.assump[cell] = grid[cell]; // still a guess-driven fix (premised on this round's other fixes)
         pz.unknown--;
         pz.rowDirty[(cell / W) | 0] = 1;
         pz.colDirty[cell % W] = 1;
@@ -883,6 +908,14 @@ function bpDecimate(pz, depth) {
   // remains). Far cheaper per node than re-running the whole
   // decimation loop, so it explores much more of the core.
   if (pz.unknown <= 400 && pz.msgR) {
+    // v6: try the CDCL core endgame first. 'dead' is a proof that
+    // this decimated state has no completion, so it backtracks
+    // exactly like an exhausted core search; 'unknown' (budget or
+    // size) falls through to the core search unchanged.
+    const cd = cdclEndgame(pz, entrySnap, roundSnaps);
+    if (cd === 'solved') return true;
+    if (cd === 'dead') { restoreState(pz, entrySnap); return false; }
+    if (globalExceeded) { restoreState(pz, entrySnap); return false; }
     if (coreSearch(pz, 0)) return true;
     if (globalExceeded) { restoreState(pz, entrySnap); return false; }
     budgetExceeded = false; // the puzzle cap inside coreSearch may have set it; the caller's search re-checks it itself
@@ -916,6 +949,593 @@ function bpDecimate(pz, depth) {
   }
   restoreState(pz, entrySnap);
   return false;
+}
+
+// ------------------------------------------------- CDCL core endgame
+//
+// When BP decimation stalls on a small residual core, encode that
+// core exactly and hand it to a small CDCL SAT solver written for
+// this file (two-watched literals, 1-UIP clause learning, VSIDS
+// with index tie-breaks, Luby restarts). No clock anywhere: the
+// only cutoff is a conflict counter.
+//
+// Which cells are variables:
+//   - every still-unknown cell;
+//   - up to CDCL_SOFT_CAP cells that decimation fixed
+//     probabilistically (pz.assump) during the current decimation
+//     call and that share a line with an unknown cell, weakest
+//     belief first. A soft cell is NOT a hard unit: it enters
+//     through a selector variable with the clause (not sel or
+//     cell = guessed value), and the solver is free to set sel
+//     false and flip the cell — the assumption relaxation. Its
+//     phase and activity still make the solver try the BP value
+//     first, so a correct guess costs nothing.
+// Every other known cell is a hard constant: those were derived
+// by exact propagation (or fixed by an ancestor decimation level,
+// whose own backtracking handles them), and exact deductions are
+// the only cells that may be hard.
+//
+// Encoding: for every line touching a variable cell, the line's
+// automaton is encoded with one auxiliary variable per (position,
+// live state) where the live-state set (forward-reachable and
+// backward-reachable under the line's constant cells) has size at
+// least two; outside the span of variable cells the path is
+// forced, so those positions need no variable. Clauses: exactly
+// one state per position, and every (state, cell value) step
+// implies the automaton's successor state. A model therefore
+// restricts to a genuine completion of the grid, and every
+// completion induces a model: the encoding is exact.
+const CDCL_SOFT_CAP = 32;
+const CDCL_CONFLICT_BUDGET = Number(process.env.CDCL_CONFLICT_BUDGET ?? 120000);
+const CDCL_CASCADE_BUDGET = Number(process.env.CDCL_CASCADE_BUDGET ?? 200000);
+const CDCL_MAX_VARS = 500000;
+const CDCL_MAX_CLAUSES = 1600000;
+let cdclConflictsTotal = 0; // diagnostics only
+
+// Two instance shapes share this builder:
+//   shallow (deep = false): constants are the current grid minus
+//     the soft cells; phases come from BP beliefs.
+//   deep (deep = true): constants are the decimation entry grid
+//     (exact deductions only); every cell that was unknown at
+//     entry is a variable, phased at the value decimation gave
+//     it (or its belief when still unknown). This is the full
+//     relaxation: cells propagation derived from a wrong guess
+//     are variables again, so a poisoned decimation can still be
+//     rescued. Used only when the shallow instance proves the
+//     current state dead.
+function buildCoreSat(pz, entryGrid, deep) {
+  const { W, H, grid } = pz;
+  const total = W * H;
+  const base = deep ? entryGrid : grid;
+  const isVar = new Uint8Array(total);
+  for (let i = 0; i < total; i++) if (base[i] === 0) isVar[i] = 1;
+  let soft = [];
+  if (!deep) {
+    // Soft candidates: decimation guesses from this call (unknown
+    // in the entry state), still at their guessed value, on a line
+    // that still has an unknown cell.
+    const softCand = [];
+    for (let i = 0; i < total; i++) {
+      if (grid[i] === 0 || pz.assump[i] === 0 || pz.assump[i] !== grid[i]) continue;
+      if (entryGrid[i] !== 0) continue;
+      const x = i % W, y = (i / W) | 0;
+      let adj = false;
+      for (let xx = 0; xx < W && !adj; xx++) if (grid[y * W + xx] === 0) adj = true;
+      for (let yy = 0; yy < H && !adj; yy++) if (grid[yy * W + x] === 0) adj = true;
+      if (adj) softCand.push(i);
+    }
+    softCand.sort((a, b) => Math.abs(pz.belief[a] - 0.5) - Math.abs(pz.belief[b] - 0.5) || a - b);
+    soft = softCand.slice(0, CDCL_SOFT_CAP);
+    for (const i of soft) isVar[i] = 1;
+  }
+
+  let nVars = 0;
+  const cellVar = new Int32Array(total); // var id per variable cell, else 0
+  const cellVars = []; // [cell, varId] in allocation order
+  const phase = [false]; // 1-based; index 0 unused
+  const activity = [0];
+  const alloc = (ph, act) => {
+    nVars++;
+    phase.push(ph);
+    activity.push(act);
+    return nVars;
+  };
+  for (let i = 0; i < total; i++) {
+    if (!isVar[i]) continue;
+    const b = pz.belief ? pz.belief[i] : 0.5;
+    let vid;
+    if (deep && grid[i] !== 0) {
+      // Decimation settled this cell: phase at its value, and let
+      // the least certain guesses be decided earliest.
+      vid = alloc(grid[i] === 1, 50 + 600 * (1 - Math.abs(b - 0.5) * 2));
+    } else {
+      vid = alloc(b >= 0.5, 100 + 1000 * Math.abs(b - 0.5));
+    }
+    cellVar[i] = vid;
+    cellVars.push([i, vid]);
+  }
+  const clauses = [];
+  const pushClause = (lits) => {
+    clauses.push(lits);
+    return clauses.length <= CDCL_MAX_CLAUSES && nVars <= CDCL_MAX_VARS;
+  };
+
+  // Encode one line. vals[k]: 0 = variable cell, 1 = filled
+  // constant, 2 = empty constant. vids[k]: SAT var id when
+  // vals[k] === 0. Returns false when the line is unsatisfiable
+  // under its constants (hard UNSAT) or the size caps are hit
+  // (the caller distinguishes via the caps check).
+  const encodeLine = (auto, n, vals, vids) => {
+    const { S, start, accept, transE, transF } = auto;
+    const allowF = (k) => vals[k] !== 2;
+    const allowE = (k) => vals[k] !== 1;
+    const F = new Uint8Array((n + 1) * S);
+    const B = new Uint8Array((n + 1) * S);
+    F[start] = 1;
+    for (let k = 0; k < n; k++) {
+      for (let s = 0; s < S; s++) {
+        if (!F[k * S + s]) continue;
+        if (allowE(k) && transE[s] >= 0) F[(k + 1) * S + transE[s]] = 1;
+        if (allowF(k) && transF[s] >= 0) F[(k + 1) * S + transF[s]] = 1;
+      }
+    }
+    B[n * S + accept] = 1;
+    for (let k = n - 1; k >= 0; k--) {
+      for (let s = 0; s < S; s++) {
+        if ((allowE(k) && transE[s] >= 0 && B[(k + 1) * S + transE[s]]) ||
+            (allowF(k) && transF[s] >= 0 && B[(k + 1) * S + transF[s]])) B[k * S + s] = 1;
+      }
+    }
+    const live = []; // live state list per position
+    for (let k = 0; k <= n; k++) {
+      const list = [];
+      for (let s = 0; s < S; s++) if (F[k * S + s] && B[k * S + s]) list.push(s);
+      if (list.length === 0) return false;
+      live.push(list);
+    }
+    // Auxiliary state variables where a position is not forced.
+    const aux = new Int32Array((n + 1) * S); // var id or 0
+    for (let k = 0; k <= n; k++) {
+      if (live[k].length < 2) continue;
+      for (const s of live[k]) {
+        aux[k * S + s] = alloc(false, 1);
+        if (nVars > CDCL_MAX_VARS) return false;
+      }
+      if (!pushClause(live[k].map((s) => aux[k * S + s]))) return false; // at least one state
+      // At most one state: pairwise for short lists, otherwise a
+      // sequential counter (Sinz) encoding, linear in the list.
+      const xs = live[k].map((s) => aux[k * S + s]);
+      if (xs.length <= 8) {
+        for (let a = 0; a < xs.length; a++) {
+          for (let b = a + 1; b < xs.length; b++) {
+            if (!pushClause([-xs[a], -xs[b]])) return false;
+          }
+        }
+      } else {
+        const sv = [];
+        for (let j = 0; j < xs.length - 1; j++) {
+          sv.push(alloc(false, 1));
+          if (nVars > CDCL_MAX_VARS) return false;
+        }
+        if (!pushClause([-xs[0], sv[0]])) return false;
+        for (let j = 1; j < xs.length - 1; j++) {
+          if (!pushClause([-xs[j], sv[j]])) return false;
+          if (!pushClause([-sv[j - 1], sv[j]])) return false;
+          if (!pushClause([-xs[j], -sv[j - 1]])) return false;
+        }
+        if (!pushClause([-xs[xs.length - 1], -sv[sv.length - 1]])) return false;
+      }
+    }
+    // Transition clauses.
+    for (let k = 0; k < n; k++) {
+      for (const s of live[k]) {
+        const sLit = live[k].length >= 2 ? aux[k * S + s] : 0;
+        for (let v = 0; v < 2; v++) { // 0 = empty, 1 = filled
+          if (v === 0 && !allowE(k)) continue;
+          if (v === 1 && !allowF(k)) continue;
+          const t = v === 1 ? transF[s] : transE[s];
+          const cellLit = vals[k] === 0 ? (v === 1 ? vids[k] : -vids[k]) : 0;
+          if (t < 0 || !(F[(k + 1) * S + t] && B[(k + 1) * S + t])) {
+            // (state s, value v) is a dead combination: forbid it.
+            const parts = [];
+            if (sLit) parts.push(-sLit);
+            if (cellLit) parts.push(-cellLit);
+            if (parts.length === 0) return false; // constants alone contradict
+            if (!pushClause(parts)) return false;
+            continue;
+          }
+          if (live[k + 1].length < 2) continue; // successor state is forced: nothing to imply
+          const parts = [];
+          if (sLit) parts.push(-sLit);
+          if (cellLit) parts.push(-cellLit);
+          parts.push(aux[(k + 1) * S + t]);
+          if (!pushClause(parts)) return false;
+        }
+      }
+    }
+    return true;
+  };
+
+  const vals = new Int8Array(71);
+  const vids = new Int32Array(71);
+  for (let y = 0; y < H; y++) {
+    let has = false;
+    for (let x = 0; x < W; x++) {
+      const i = y * W + x;
+      vals[x] = isVar[i] ? 0 : base[i];
+      vids[x] = cellVar[i];
+      if (isVar[i]) has = true;
+    }
+    if (!has) continue;
+    if (!encodeLine(pz.rowAuto[y], W, vals, vids)) {
+      return clauses.length > CDCL_MAX_CLAUSES || nVars > CDCL_MAX_VARS ? null : { unsatHard: true };
+    }
+  }
+  for (let x = 0; x < W; x++) {
+    let has = false;
+    for (let y = 0; y < H; y++) {
+      const i = y * W + x;
+      vals[y] = isVar[i] ? 0 : base[i];
+      vids[y] = cellVar[i];
+      if (isVar[i]) has = true;
+    }
+    if (!has) continue;
+    if (!encodeLine(pz.colAuto[x], H, vals, vids)) {
+      return clauses.length > CDCL_MAX_CLAUSES || nVars > CDCL_MAX_VARS ? null : { unsatHard: true };
+    }
+  }
+  // Selector clauses for soft cells: (not sel or cell = guess).
+  for (const cell of soft) {
+    const sel = alloc(true, 1e6);
+    const lit = grid[cell] === 1 ? cellVar[cell] : -cellVar[cell];
+    if (!pushClause([-sel, lit])) return null;
+  }
+  if (nVars > CDCL_MAX_VARS || clauses.length > CDCL_MAX_CLAUSES) return null;
+  return { nVars, clauses, phase, activity, cellVars, soft };
+}
+
+// A compact CDCL solver. Deterministic: fixed heap tie-breaks
+// (higher activity, then lower variable id), Luby restarts, and a
+// conflict-count budget as the only cutoff.
+function cdclSolve(nVars, clauses, phaseInit, actInit, conflictBudget) {
+  const assign = new Int8Array(nVars + 1); // 0 unassigned, 1 true, -1 false
+  const lvl = new Int32Array(nVars + 1);
+  const reason = new Int32Array(nVars + 1).fill(-1);
+  const activity = new Float64Array(nVars + 1);
+  const savedPhase = new Int8Array(nVars + 1);
+  for (let v = 1; v <= nVars; v++) {
+    activity[v] = actInit[v] || 0;
+    savedPhase[v] = phaseInit[v] ? 1 : -1;
+  }
+  const pool = [];
+  const cOff = [];
+  const cSize = [];
+  const watch = new Map(); // literal -> array of clause ids watching it
+  const watchPush = (lit, ci) => {
+    let a = watch.get(lit);
+    if (!a) { a = []; watch.set(lit, a); }
+    a.push(ci);
+  };
+  const addClause = (lits) => {
+    const ci = cOff.length;
+    cOff.push(pool.length);
+    cSize.push(lits.length);
+    for (const l of lits) pool.push(l);
+    watchPush(lits[0], ci);
+    if (lits.length > 1) watchPush(lits[1], ci);
+    return ci;
+  };
+  for (const c of clauses) {
+    if (c.length === 0) return { status: 'unsat', conflicts: 0 };
+    addClause(c);
+  }
+  const trail = [];
+  const trailLim = [];
+  let qhead = 0;
+  let decisionLevel = 0;
+  const valueLit = (l) => {
+    const a = assign[l < 0 ? -l : l];
+    return a === 0 ? 0 : (l > 0 ? a : -a);
+  };
+  const enqueue = (l, rsn) => {
+    const v = l < 0 ? -l : l;
+    const val = l > 0 ? 1 : -1;
+    if (assign[v] !== 0) return assign[v] === val;
+    assign[v] = val;
+    savedPhase[v] = val;
+    lvl[v] = decisionLevel;
+    reason[v] = rsn;
+    trail.push(l);
+    return true;
+  };
+  // Decision heap: max activity, ties to the lower variable id.
+  const heap = [];
+  const inHeap = new Int32Array(nVars + 1).fill(-1);
+  const heapLess = (a, b) => activity[a] > activity[b] || (activity[a] === activity[b] && a < b);
+  const heapSwap = (i, j) => {
+    const t = heap[i]; heap[i] = heap[j]; heap[j] = t;
+    inHeap[heap[i]] = i; inHeap[heap[j]] = j;
+  };
+  const heapUp = (i) => {
+    const v = heap[i];
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (!heapLess(v, heap[p])) break;
+      heap[i] = heap[p]; inHeap[heap[i]] = i; i = p;
+    }
+    heap[i] = v; inHeap[v] = i;
+  };
+  const heapDown = (i) => {
+    const v = heap[i];
+    for (;;) {
+      let c = 2 * i + 1;
+      if (c >= heap.length) break;
+      if (c + 1 < heap.length && heapLess(heap[c + 1], heap[c])) c++;
+      if (!heapLess(heap[c], v)) break;
+      heap[i] = heap[c]; inHeap[heap[i]] = i; i = c;
+    }
+    heap[i] = v; inHeap[v] = i;
+  };
+  const heapInsert = (v) => {
+    if (inHeap[v] >= 0) return;
+    inHeap[v] = heap.length;
+    heap.push(v);
+    heapUp(heap.length - 1);
+  };
+  const heapPop = () => {
+    const top = heap[0];
+    const last = heap.pop();
+    inHeap[top] = -1;
+    if (heap.length > 0) {
+      heap[0] = last; inHeap[last] = 0;
+      heapDown(0);
+    }
+    return top;
+  };
+  for (let v = 1; v <= nVars; v++) heapInsert(v);
+  let varInc = 1;
+  const bump = (v) => {
+    activity[v] += varInc;
+    if (activity[v] > 1e100) {
+      for (let u = 1; u <= nVars; u++) activity[u] *= 1e-100;
+      varInc *= 1e-100;
+    }
+    if (inHeap[v] >= 0) heapUp(inHeap[v]);
+  };
+  const cancelUntil = (level) => {
+    if (decisionLevel <= level) return;
+    for (let i = trail.length - 1; i >= trailLim[level]; i--) {
+      const v = trail[i] < 0 ? -trail[i] : trail[i];
+      assign[v] = 0;
+      reason[v] = -1;
+      heapInsert(v);
+    }
+    trail.length = trailLim[level];
+    trailLim.length = level;
+    qhead = trail.length;
+    decisionLevel = level;
+  };
+  const propagate = () => {
+    let confl = -1;
+    while (qhead < trail.length) {
+      const p = trail[qhead++];
+      const ws = watch.get(-p);
+      if (!ws) continue;
+      let i = 0;
+      while (i < ws.length) {
+        const ci = ws[i];
+        const off = cOff[ci];
+        const sz = cSize[ci];
+        if (sz === 1) { confl = ci; qhead = trail.length; break; }
+        // Keep the falsified watched literal at position 1.
+        if (pool[off] === -p) {
+          pool[off] = pool[off + 1];
+          pool[off + 1] = -p;
+        }
+        const other = pool[off];
+        if (valueLit(other) === 1) { i++; continue; }
+        let moved = false;
+        for (let k = 2; k < sz; k++) {
+          if (valueLit(pool[off + k]) !== -1) {
+            const nl = pool[off + k];
+            pool[off + k] = pool[off + 1];
+            pool[off + 1] = nl;
+            watchPush(nl, ci);
+            ws.splice(i, 1);
+            moved = true;
+            break;
+          }
+        }
+        if (moved) continue;
+        if (valueLit(other) === -1) { confl = ci; qhead = trail.length; break; }
+        if (!enqueue(other, ci)) { confl = ci; qhead = trail.length; break; }
+        i++;
+      }
+      if (confl >= 0) break;
+    }
+    return confl;
+  };
+  const seen = new Uint8Array(nVars + 1);
+  const analyze = (conflCi) => {
+    const learnt = [0];
+    let pathC = 0;
+    let btlevel = 0;
+    let ci = conflCi;
+    let p = 0;
+    let idx = trail.length - 1;
+    let first = true;
+    do {
+      const off = cOff[ci];
+      const sz = cSize[ci];
+      for (let k = 0; k < sz; k++) {
+        const q = pool[off + k];
+        if (!first && q === p) continue;
+        const v = q < 0 ? -q : q;
+        if (seen[v] || lvl[v] === 0) continue;
+        seen[v] = 1;
+        bump(v);
+        if (lvl[v] >= decisionLevel) pathC++;
+        else {
+          learnt.push(q);
+          if (lvl[v] > btlevel) btlevel = lvl[v];
+        }
+      }
+      first = false;
+      while (!seen[trail[idx] < 0 ? -trail[idx] : trail[idx]]) idx--;
+      p = trail[idx];
+      idx--;
+      seen[p < 0 ? -p : p] = 0;
+      pathC--;
+      ci = reason[p < 0 ? -p : p];
+    } while (pathC > 0);
+    learnt[0] = -p;
+    for (let k = 1; k < learnt.length; k++) seen[learnt[k] < 0 ? -learnt[k] : learnt[k]] = 0;
+    return { learnt, btlevel };
+  };
+  // Unit clauses first (level 0).
+  for (let ci = 0; ci < cOff.length; ci++) {
+    if (cSize[ci] === 1 && !enqueue(pool[cOff[ci]], ci)) {
+      return { status: 'unsat', conflicts: 0 };
+    }
+  }
+  const luby = (i) => {
+    // Luby sequence (i >= 1): 1, 2, 1, 1, 2, 4, ... deterministic.
+    let size = 1, seq = 0;
+    while (size < i + 1) { seq++; size = 2 * size + 1; }
+    let x = i;
+    while (size - 1 !== x) {
+      size = (size - 1) >> 1;
+      seq--;
+      x = x % size;
+    }
+    return 1 << seq;
+  };
+  let conflicts = 0;
+  let restarts = 0;
+  let conflictAtRestart = 0;
+  for (;;) {
+    const confl = propagate();
+    if (confl >= 0) {
+      conflicts++;
+      if (decisionLevel === 0) return { status: 'unsat', conflicts };
+      if (conflicts > conflictBudget) return { status: 'unknown', conflicts };
+      const { learnt, btlevel } = analyze(confl);
+      cancelUntil(btlevel);
+      const ci = addClause(learnt);
+      enqueue(learnt[0], ci);
+      varInc *= 1 / 0.95;
+    } else {
+      if (conflicts - conflictAtRestart >= luby(restarts + 1) * 100) {
+        restarts++;
+        conflictAtRestart = conflicts;
+        cancelUntil(0);
+        continue;
+      }
+      if (trail.length === nVars) return { status: 'sat', conflicts, assign };
+      let v = -1;
+      while (heap.length > 0) {
+        const cand = heapPop();
+        if (assign[cand] === 0) { v = cand; break; }
+      }
+      if (v < 0) return { status: 'sat', conflicts, assign };
+      trailLim.push(trail.length);
+      decisionLevel++;
+      enqueue(savedPhase[v] > 0 ? v : -v, -1);
+    }
+  }
+}
+
+// Solve the residual core with CDCL. Returns 'solved' (grid
+// completed and re-verified by exact propagation), 'dead' (the
+// current decimated state provably has no completion) or
+// 'unknown' (no CDCL verdict within budget / instance too large;
+// the caller falls back to the v5 core search).
+const CDCL_DEBUG = process.env.CDCL_DEBUG === '1';
+
+// Run one CDCL attempt over a built instance and, on SAT, apply
+// the model to the grid and re-verify with exact propagation.
+// Returns the solver status ('sat' only after verification).
+function cdclAttempt(pz, inst, budget) {
+  const res = cdclSolve(inst.nVars, inst.clauses, inst.phase, inst.activity, budget);
+  cdclConflictsTotal += res.conflicts;
+  // Charge the shared work budget for the encoding and the search,
+  // so the run's total effort stays comparable to v5's accounting.
+  workUnits += Math.ceil(inst.clauses.length / 50) + Math.ceil(res.conflicts / 4);
+  if (workUnits > GLOBAL_WORK_LIMIT) globalExceeded = true;
+  if (CDCL_DEBUG) console.error(`cdcl: ${res.status} conflicts=${res.conflicts} vars=${inst.nVars} clauses=${inst.clauses.length}`);
+  if (res.status !== 'sat') return res.status;
+  const snap = snapshotState(pz);
+  const { W, grid } = pz;
+  for (const [cell, vid] of inst.cellVars) {
+    const val = res.assign[vid] === 1 ? 1 : 2;
+    grid[cell] = val;
+    if (pz.assump[cell] !== 0) pz.assump[cell] = val;
+    pz.rowDirty[(cell / W) | 0] = 1;
+    pz.colDirty[cell % W] = 1;
+  }
+  let unk = 0;
+  for (let i = 0; i < grid.length; i++) if (grid[i] === 0) unk++;
+  pz.unknown = unk;
+  if (propagate(pz) === 'solved') return 'sat';
+  restoreState(pz, snap);
+  return 'unknown'; // unreachable if the encoding is right; stay safe
+}
+
+// The conflict budget an attempt may actually use: its level cap,
+// further limited to what this puzzle's fair-share work allowance
+// can pay for (at the calibrated rate of 4 conflicts per work
+// unit), so CDCL can never starve the puzzles after this one.
+function cdclAfford(cap) {
+  const left = (puzzleWorkLimit - (workUnits - workBase)) * 4;
+  return Math.max(0, Math.min(cap, left));
+}
+
+function cdclEndgame(pz, entrySnap, roundSnaps) {
+  const inst = buildCoreSat(pz, entrySnap.grid, false);
+  if (!inst) { if (CDCL_DEBUG) console.error('cdcl: shallow instance too large'); return 'unknown'; }
+  if (inst.unsatHard) { if (CDCL_DEBUG) console.error('cdcl: hard unsat in shallow encoding'); return 'dead'; }
+  const st = cdclAttempt(pz, inst, cdclAfford(CDCL_CONFLICT_BUDGET));
+  if (st === 'sat') return 'solved';
+  if (st === 'unknown') return 'unknown';
+  // The shallow instance is UNSAT: some decimation guess (or a
+  // cell propagation derived from one) was wrong, and merely
+  // freeing the guesses cannot repair it, because the derived
+  // cells stay fixed. Cascade through the decimation rounds from
+  // the latest backwards: at each level the instance's constants
+  // are that round's starting grid (exact deductions plus the
+  // guesses of earlier rounds) and every cell still unknown
+  // there is a variable again, phased at the value the final
+  // decimation gave it. A level's SAT rescues the puzzle; UNSAT
+  // relaxes one round further; the last level is the entry state
+  // itself, whose UNSAT is a genuine dead end.
+  const bases = [];
+  const seenUnk = new Set();
+  for (let i = roundSnaps.length - 1; i >= 0; i--) {
+    const g = roundSnaps[i].grid;
+    let u = 0;
+    for (let k = 0; k < g.length; k++) if (g[k] === 0) u++;
+    if (seenUnk.has(u)) continue;
+    seenUnk.add(u);
+    bases.push(g);
+  }
+  {
+    let u = 0;
+    for (let k = 0; k < entrySnap.grid.length; k++) if (entrySnap.grid[k] === 0) u++;
+    if (!seenUnk.has(u)) bases.push(entrySnap.grid);
+  }
+  for (const baseGrid of bases) {
+    if (workUnits > GLOBAL_WORK_LIMIT) { globalExceeded = true; return 'unknown'; }
+    const budget = cdclAfford(CDCL_CASCADE_BUDGET);
+    if (budget < 5000) return 'unknown';
+    const dinst = buildCoreSat(pz, baseGrid, true);
+    if (!dinst) { if (CDCL_DEBUG) console.error('cdcl: cascade instance too large'); return 'unknown'; }
+    if (dinst.unsatHard) continue; // this base already contradicts a line: relax further
+    const dst = cdclAttempt(pz, dinst, budget);
+    if (dst === 'sat') return 'solved';
+    if (dst === 'unknown') return 'unknown';
+    // UNSAT at this level: relax one round further.
+  }
+  return 'dead';
 }
 
 // Exact depth-first search over a small remaining core, guided by
